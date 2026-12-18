@@ -2,11 +2,11 @@
 use super::*;
 
 #[test]
-fn opencc_taiwan_vocab() {
-    assert_eq!(finalize("这个软件的性能", "s2twp"), "這個軟體的效能");
-    assert_eq!(finalize("hello", "s2twp"), "hello");
-    assert_eq!(finalize("软件", "off"), "软件");
-    assert_eq!(finalize("不太好， 太高了。 ok", "s2twp"), "不太好，太高了。ok");
+fn tidies_chinese_punctuation() {
+    assert_eq!(tidy(" 今天下午三點,然後回家看電影. "), "今天下午三點，然後回家看電影。");
+    assert_eq!(tidy("不太好， 太高了。 ok"), "不太好，太高了。ok");
+    assert_eq!(tidy("Hello, world. It's 3.5, right?"), "Hello, world. It's 3.5, right?");
+    assert_eq!(tidy("版本1.2 的 roadmap"), "版本1.2 的 roadmap");
 }
 #[test]
 fn commands() {

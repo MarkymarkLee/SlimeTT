@@ -164,6 +164,15 @@ mod coreaudio {
 }
 
 /// Linear-interpolation resampler, good enough for speech going into a 16 kHz model.
+/// Resample a whole mono recording to 16 kHz.
+pub fn to_16k(mono: &[f32], rate: u32) -> Vec<f32> {
+    if rate == SR {
+        mono.to_vec()
+    } else {
+        Resampler::new(rate, SR).process(mono)
+    }
+}
+
 struct Resampler {
     step: f64,
     pos: f64,

@@ -1,90 +1,47 @@
-//! Safe wrappers over the sherpa-onnx C API plus the model catalog.
-use crate::sherpa_sys::*;
+//! Whisper through whisper.cpp (runs on the GPU via Metal): the model catalog, the language list, and
+//! transcription of one stretch of audio.
 use anyhow::{Context, Result, anyhow};
-use std::{
-    ffi::{CStr, CString},
-    path::{Path, PathBuf},
-};
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Kind {
-    SenseVoice,
-    Qwen3Asr,
-    FireRedAsr,
-    FireRedAsrCtc,
-    FunAsrNano,
-    Whisper,
-    OfflineTransducer,
-    OnlineTransducer,
-}
+use std::path::PathBuf;
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
 
 pub struct ModelSpec {
     pub key: &'static str,
-    pub label: &'static str,
-    pub archive: &'static str,
-    pub kind: Kind,
+    pub name: &'static str,
+    /// File name in the whisper.cpp model repository.
+    pub file: &'static str,
+    pub mb: u32,
+    pub blurb: &'static str,
 }
 
+pub const DEFAULT_MODEL: &str = "turbo-q5";
 pub const CATALOG: &[ModelSpec] = &[
     ModelSpec {
-        key: "sense-voice-int8",
-        label: "SenseVoice small int8 (fast)",
-        archive: "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09",
-        kind: Kind::SenseVoice,
+        key: "small-q5",
+        name: "Small",
+        file: "ggml-small-q5_1.bin",
+        mb: 190,
+        blurb: "Quickest and lightest. Good for clear English; weaker on names, accents and mixed languages.",
     },
     ModelSpec {
-        key: "sense-voice",
-        label: "SenseVoice small fp32",
-        archive: "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2025-09-09",
-        kind: Kind::SenseVoice,
+        key: "turbo-q5",
+        name: "Turbo",
+        file: "ggml-large-v3-turbo-q5_0.bin",
+        mb: 574,
+        blurb: "Large-model accuracy at close to Small's speed. The best fit for most Macs.",
     },
     ModelSpec {
-        key: "qwen3-asr-0.6b-int8",
-        label: "Qwen3-ASR 0.6B int8",
-        archive: "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
-        kind: Kind::Qwen3Asr,
+        key: "turbo",
+        name: "Turbo, full precision",
+        file: "ggml-large-v3-turbo.bin",
+        mb: 1620,
+        blurb: "The same model uncompressed. Slightly steadier on hard audio, three times the download.",
     },
     ModelSpec {
-        key: "fire-red-asr2-int8",
-        label: "FireRedASR2 AED int8",
-        archive: "sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26",
-        kind: Kind::FireRedAsr,
-    },
-    ModelSpec {
-        key: "fire-red-asr2-ctc-int8",
-        label: "FireRedASR2 CTC int8",
-        archive: "sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25",
-        kind: Kind::FireRedAsrCtc,
-    },
-    ModelSpec {
-        key: "funasr-nano-int8",
-        label: "FunASR Nano int8",
-        archive: "sherpa-onnx-funasr-nano-int8-2025-12-30",
-        kind: Kind::FunAsrNano,
-    },
-    ModelSpec {
-        key: "whisper-turbo",
-        label: "Whisper large-v3-turbo (slow on CPU)",
-        archive: "sherpa-onnx-whisper-turbo",
-        kind: Kind::Whisper,
-    },
-    ModelSpec {
-        key: "x-asr-offline-int8",
-        label: "X-ASR zh-en offline int8",
-        archive: "sherpa-onnx-x-asr-zipformer-transducer-zh-en-punct-int8-2026-06-03",
-        kind: Kind::OfflineTransducer,
-    },
-    ModelSpec {
-        key: "x-asr-480ms-streaming-int8",
-        label: "X-ASR zh-en streaming 480ms int8",
-        archive: "sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05",
-        kind: Kind::OnlineTransducer,
-    },
-    ModelSpec {
-        key: "zipformer-multilingual-streaming",
-        label: "Zipformer multilingual streaming",
-        archive: "sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10",
-        kind: Kind::OnlineTransducer,
+        key: "large-v3-q5",
+        name: "Large v3",
+        file: "ggml-large-v3-q5_0.bin",
+        mb: 1080,
+        blurb: "The most accurate, and several times slower. For fast Macs or when accuracy matters most.",
     },
 ];
 
@@ -92,290 +49,207 @@ pub fn spec(key: &str) -> Option<&'static ModelSpec> {
     CATALOG.iter().find(|m| m.key == key)
 }
 
-/// First file in `dir` whose name contains `pat` and ends with `ext`, preferring int8 variants.
-fn pick(dir: &Path, pat: &str, ext: &str) -> Result<String> {
-    let mut hits: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.contains(pat) && n.ends_with(ext))
-        })
-        .collect();
-    hits.sort_by_key(|p| !p.to_string_lossy().contains("int8"));
-    hits.first()
-        .map(|p| p.to_string_lossy().into_owned())
-        .ok_or_else(|| anyhow!("no {pat}*{ext} in {}", dir.display()))
+pub fn model_path(spec: &ModelSpec) -> PathBuf {
+    crate::config::models_dir().join(spec.file)
 }
 
-/// Owns the CStrings a config points at; `c()` hands out stable pointers.
-#[derive(Default)]
-struct Strs(Vec<CString>);
-impl Strs {
-    fn c(&mut self, s: &str) -> *const std::os::raw::c_char {
-        self.0.push(CString::new(s).unwrap());
-        self.0.last().unwrap().as_ptr()
-    }
-}
-
-pub struct Offline {
-    ptr: *const SherpaOnnxOfflineRecognizer,
-    _s: Strs,
-}
-unsafe impl Send for Offline {}
-impl Drop for Offline {
-    fn drop(&mut self) {
-        unsafe { SherpaOnnxDestroyOfflineRecognizer(self.ptr) }
-    }
-}
-
-impl Offline {
-    pub fn load(spec: &ModelSpec, dir: &Path, threads: i32) -> Result<Self> {
-        let mut s = Strs::default();
-        let mut cfg = SherpaOnnxOfflineRecognizerConfig {
-            feat_config: SherpaOnnxFeatureConfig {
-                sample_rate: 16000,
-                feature_dim: 80,
-            },
-            ..Default::default()
-        };
-        cfg.decoding_method = s.c("greedy_search");
-        let m = &mut cfg.model_config;
-        m.num_threads = threads;
-        m.provider = s.c("cpu");
-        m.modeling_unit = s.c("cjkchar");
-        match spec.kind {
-            Kind::SenseVoice => {
-                m.sense_voice = SherpaOnnxOfflineSenseVoiceModelConfig {
-                    model: s.c(&pick(dir, "model", ".onnx")?),
-                    language: s.c("auto"),
-                    use_itn: 1,
-                };
-                m.tokens = s.c(&pick(dir, "tokens", ".txt")?);
-            }
-            Kind::Qwen3Asr => {
-                m.qwen3_asr = SherpaOnnxOfflineQwen3ASRModelConfig {
-                    conv_frontend: s.c(&pick(dir, "conv_frontend", ".onnx")?),
-                    encoder: s.c(&pick(dir, "encoder", ".onnx")?),
-                    decoder: s.c(&pick(dir, "decoder", ".onnx")?),
-                    tokenizer: s.c(&dir.join("tokenizer").to_string_lossy()),
-                    max_total_len: 512,
-                    max_new_tokens: 128,
-                    temperature: 1e-6,
-                    top_p: 0.8,
-                    seed: 42,
-                    hotwords: s.c(""),
-                };
-                cfg.feat_config.feature_dim = 128;
-            }
-            Kind::FireRedAsr => {
-                m.fire_red_asr = SherpaOnnxOfflineFireRedAsrModelConfig {
-                    encoder: s.c(&pick(dir, "encoder", ".onnx")?),
-                    decoder: s.c(&pick(dir, "decoder", ".onnx")?),
-                };
-                m.tokens = s.c(&pick(dir, "tokens", ".txt")?);
-            }
-            Kind::FireRedAsrCtc => {
-                m.fire_red_asr_ctc = SherpaOnnxOfflineFireRedAsrCtcModelConfig {
-                    model: s.c(&pick(dir, "model", ".onnx")?),
-                };
-                m.tokens = s.c(&pick(dir, "tokens", ".txt")?);
-            }
-            Kind::FunAsrNano => {
-                m.funasr_nano = SherpaOnnxOfflineFunASRNanoModelConfig {
-                    encoder_adaptor: s.c(&pick(dir, "encoder_adaptor", ".onnx")?),
-                    llm: s.c(&pick(dir, "llm", ".onnx")?),
-                    embedding: s.c(&pick(dir, "embedding", ".onnx")?),
-                    tokenizer: s.c(&dir.join("Qwen3-0.6B").to_string_lossy()),
-                    system_prompt: s.c("You are a helpful assistant."),
-                    user_prompt: s.c("语音转写:"),
-                    max_new_tokens: 512,
-                    temperature: 1e-6,
-                    top_p: 0.8,
-                    seed: 42,
-                    language: s.c(""),
-                    itn: 1,
-                    hotwords: s.c(""),
-                };
-            }
-            Kind::Whisper => {
-                m.whisper = SherpaOnnxOfflineWhisperModelConfig {
-                    encoder: s.c(&pick(dir, "encoder", ".onnx")?),
-                    decoder: s.c(&pick(dir, "decoder", ".onnx")?),
-                    language: s.c(""),
-                    task: s.c("transcribe"),
-                    tail_paddings: -1,
-                    enable_token_timestamps: 0,
-                    enable_segment_timestamps: 0,
-                };
-                m.tokens = s.c(&pick(dir, "tokens", ".txt")?);
-            }
-            Kind::OfflineTransducer => {
-                m.transducer = SherpaOnnxOfflineTransducerModelConfig {
-                    encoder: s.c(&pick(dir, "encoder", ".onnx")?),
-                    decoder: s.c(&pick(dir, "decoder", ".onnx")?),
-                    joiner: s.c(&pick(dir, "joiner", ".onnx")?),
-                };
-                m.tokens = s.c(&pick(dir, "tokens", ".txt")?);
-            }
-            Kind::OnlineTransducer => return Err(anyhow!("{} is a streaming model", spec.key)),
-        }
-        let ptr = unsafe { SherpaOnnxCreateOfflineRecognizer(&cfg) };
-        if ptr.is_null() {
-            return Err(anyhow!("sherpa-onnx refused config for {}", spec.key));
-        }
-        Ok(Self { ptr, _s: s })
-    }
-
-    pub fn transcribe(&self, samples: &[f32]) -> String {
-        unsafe {
-            let st = SherpaOnnxCreateOfflineStream(self.ptr);
-            SherpaOnnxAcceptWaveformOffline(st, 16000, samples.as_ptr(), samples.len() as i32);
-            SherpaOnnxDecodeOfflineStream(self.ptr, st);
-            let r = SherpaOnnxGetOfflineStreamResult(st);
-            let text = CStr::from_ptr((*r).text).to_string_lossy().trim().to_string();
-            SherpaOnnxDestroyOfflineRecognizerResult(r);
-            SherpaOnnxDestroyOfflineStream(st);
-            text
-        }
-    }
-}
-
-pub struct Online {
-    rec: *const SherpaOnnxOnlineRecognizer,
-    stream: *const SherpaOnnxOnlineStream,
-    _s: Strs,
-}
-unsafe impl Send for Online {}
-impl Drop for Online {
-    fn drop(&mut self) {
-        unsafe {
-            SherpaOnnxDestroyOnlineStream(self.stream);
-            SherpaOnnxDestroyOnlineRecognizer(self.rec)
-        }
-    }
-}
-
-impl Online {
-    pub fn load(spec: &ModelSpec, dir: &Path, threads: i32) -> Result<Self> {
-        if spec.kind != Kind::OnlineTransducer {
-            return Err(anyhow!("{} is not a streaming model", spec.key));
-        }
-        let mut s = Strs::default();
-        let mut cfg = SherpaOnnxOnlineRecognizerConfig {
-            feat_config: SherpaOnnxFeatureConfig {
-                sample_rate: 16000,
-                feature_dim: 80,
-            },
-            ..Default::default()
-        };
-        cfg.decoding_method = s.c("greedy_search");
-        cfg.max_active_paths = 4;
-        cfg.model_config.transducer = SherpaOnnxOnlineTransducerModelConfig {
-            encoder: s.c(&pick(dir, "encoder", ".onnx")?),
-            decoder: s.c(&pick(dir, "decoder", ".onnx")?),
-            joiner: s.c(&pick(dir, "joiner", ".onnx")?),
-        };
-        cfg.model_config.tokens = s.c(&pick(dir, "tokens", ".txt")?);
-        cfg.model_config.num_threads = threads;
-        cfg.model_config.provider = s.c("cpu");
-        cfg.model_config.modeling_unit = s.c("cjkchar");
-        let rec = unsafe { SherpaOnnxCreateOnlineRecognizer(&cfg) };
-        if rec.is_null() {
-            return Err(anyhow!("sherpa-onnx refused config for {}", spec.key));
-        }
-        let stream = unsafe { SherpaOnnxCreateOnlineStream(rec) };
-        Ok(Self { rec, stream, _s: s })
-    }
-
-    /// Feed audio, return the current partial text for the segment.
-    pub fn push(&self, samples: &[f32]) -> String {
-        unsafe {
-            SherpaOnnxOnlineStreamAcceptWaveform(self.stream, 16000, samples.as_ptr(), samples.len() as i32);
-            while SherpaOnnxIsOnlineStreamReady(self.rec, self.stream) != 0 {
-                SherpaOnnxDecodeOnlineStream(self.rec, self.stream);
-            }
-            let r = SherpaOnnxGetOnlineStreamResult(self.rec, self.stream);
-            let text = CStr::from_ptr((*r).text).to_string_lossy().trim().to_string();
-            SherpaOnnxDestroyOnlineRecognizerResult(r);
-            text
-        }
-    }
-    pub fn reset(&self) {
-        unsafe { SherpaOnnxOnlineStreamReset(self.rec, self.stream) }
-    }
-}
-
-pub struct Vad {
-    ptr: *const SherpaOnnxVoiceActivityDetector,
-    _s: Strs,
-}
-unsafe impl Send for Vad {}
-impl Drop for Vad {
-    fn drop(&mut self) {
-        unsafe { SherpaOnnxDestroyVoiceActivityDetector(self.ptr) }
-    }
-}
-
-pub const VAD_WINDOW: usize = 512;
-
-impl Vad {
-    /// Silero VAD: 600 ms silence ends a segment; 15 s hard cap force-finalizes.
-    pub fn load(model: &Path) -> Result<Self> {
-        let mut s = Strs::default();
-        let mut cfg = SherpaOnnxVadModelConfig {
-            silero_vad: SherpaOnnxSileroVadModelConfig {
-                model: s.c(&model.to_string_lossy()),
-                threshold: 0.5,
-                min_silence_duration: 0.6,
-                min_speech_duration: 0.1, // low so a lone "喔" counts
-                window_size: VAD_WINDOW as i32,
-                max_speech_duration: 15.0,
-            },
-            ..Default::default()
-        };
-        cfg.sample_rate = 16000;
-        cfg.num_threads = 1;
-        cfg.provider = s.c("cpu");
-        let ptr = unsafe { SherpaOnnxCreateVoiceActivityDetector(&cfg, 60.0) };
-        if ptr.is_null() {
-            return Err(anyhow!("vad load failed"));
-        }
-        Ok(Self { ptr, _s: s })
-    }
-    pub fn accept(&self, window: &[f32]) {
-        unsafe { SherpaOnnxVoiceActivityDetectorAcceptWaveform(self.ptr, window.as_ptr(), window.len() as i32) }
-    }
-    pub fn speaking(&self) -> bool {
-        unsafe { SherpaOnnxVoiceActivityDetectorDetected(self.ptr) != 0 }
-    }
-    pub fn flush(&self) {
-        unsafe { SherpaOnnxVoiceActivityDetectorFlush(self.ptr) }
-    }
-    pub fn reset(&self) {
-        unsafe { SherpaOnnxVoiceActivityDetectorReset(self.ptr) }
-    }
-    /// Pop all completed speech segments.
-    pub fn segments(&self) -> Vec<Vec<f32>> {
-        let mut out = Vec::new();
-        unsafe {
-            while SherpaOnnxVoiceActivityDetectorEmpty(self.ptr) == 0 {
-                let seg = SherpaOnnxVoiceActivityDetectorFront(self.ptr);
-                out.push(std::slice::from_raw_parts((*seg).samples, (*seg).n as usize).to_vec());
-                SherpaOnnxDestroySpeechSegment(seg);
-                SherpaOnnxVoiceActivityDetectorPop(self.ptr);
-            }
-        }
-        out
-    }
-}
-
-/// Resolve the models directory for a spec, downloading if needed.
+/// Download the model file if it is not there yet.
 pub fn ensure(spec: &ModelSpec, progress: &dyn Fn(u64, u64)) -> Result<PathBuf> {
-    crate::download::ensure_archive(&crate::config::models_dir(), spec.archive, progress)
-        .with_context(|| spec.key.to_string())
+    const REPO: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
+    crate::download::ensure_file(&model_path(spec), &format!("{REPO}/{}", spec.file), progress)
 }
-pub fn ensure_vad(progress: &dyn Fn(u64, u64)) -> Result<PathBuf> {
-    crate::download::ensure_file(&crate::config::models_dir(), "silero_vad.onnx", progress)
+
+pub struct Language {
+    /// What settings.toml stores.
+    pub key: &'static str,
+    pub label: &'static str,
+    /// Whisper's language code. Both Chinese scripts share "zh"; `hint` is what picks the script.
+    pub code: &'static str,
+    /// Opening words for Whisper's prompt: it continues in the script and style of the text before it.
+    pub hint: &'static str,
+}
+
+const fn lang(key: &'static str, label: &'static str, code: &'static str, hint: &'static str) -> Language {
+    Language { key, label, code, hint }
+}
+
+pub const LANGUAGES: &[Language] = &[
+    lang("en", "English", "en", ""),
+    lang(
+        "zh-TW",
+        "繁體中文  Traditional Chinese",
+        "zh",
+        "以下是繁體中文的句子，有時會夾雜 English。",
+    ),
+    lang(
+        "zh-CN",
+        "简体中文  Simplified Chinese",
+        "zh",
+        "以下是简体中文的句子，有时会夹杂 English。",
+    ),
+    lang("yue", "廣東話  Cantonese", "yue", "以下係廣東話嘅句子。"),
+    lang("ja", "日本語  Japanese", "ja", ""),
+    lang("ko", "한국어  Korean", "ko", ""),
+    lang("es", "Español  Spanish", "es", ""),
+    lang("fr", "Français  French", "fr", ""),
+    lang("de", "Deutsch  German", "de", ""),
+    lang("pt", "Português  Portuguese", "pt", ""),
+    lang("it", "Italiano  Italian", "it", ""),
+    lang("hi", "हिन्दी  Hindi", "hi", ""),
+    lang("id", "Bahasa Indonesia", "id", ""),
+    lang("vi", "Tiếng Việt  Vietnamese", "vi", ""),
+    lang("th", "ไทย  Thai", "th", ""),
+    lang("ru", "Русский  Russian", "ru", ""),
+];
+
+/// The languages the user picked, main one first (English if the list is empty or unknown).
+pub fn chosen(keys: &[String]) -> Vec<&'static Language> {
+    let v: Vec<_> = keys
+        .iter()
+        .filter_map(|k| LANGUAGES.iter().find(|l| l.key == k))
+        .collect();
+    if v.is_empty() { vec![&LANGUAGES[0]] } else { v }
+}
+
+/// A rule for the cleanup prompt saying which Chinese script to write, if the user dictates Chinese.
+/// It has to say that English is left alone: without that, small models read it as "answer in Chinese".
+pub fn script_rule(keys: &[String]) -> &'static str {
+    match chosen(keys)
+        .iter()
+        .find(|l| l.code == "zh" || l.code == "yue")
+        .map(|l| l.key)
+    {
+        Some("zh-CN") => {
+            "- Words spoken in Chinese are written in Simplified characters. English words are left in English.\n"
+        }
+        Some(_) => {
+            "- Words spoken in Chinese are written in Traditional characters, as used in Taiwan. Keep the speaker's own words. English words are left in English.\n"
+        }
+        None => "",
+    }
+}
+
+pub struct Segment {
+    pub text: String,
+    /// Seconds from the start of the audio passed in.
+    pub start: f32,
+    pub end: f32,
+}
+
+pub struct Whisper {
+    state: WhisperState,
+}
+
+const THREADS: usize = 4; // the GPU does the heavy part; these only compute the spectrogram and sample tokens
+
+impl Whisper {
+    pub fn load(spec: &ModelSpec) -> Result<Self> {
+        static QUIET: std::sync::Once = std::sync::Once::new();
+        QUIET.call_once(whisper_rs::install_logging_hooks); // whisper.cpp otherwise prints pages to stderr
+        let path = model_path(spec);
+        let mut params = WhisperContextParameters::default();
+        params.flash_attn(true); // off by default in the binding; about twice as fast on Apple GPUs
+        let ctx =
+            WhisperContext::new_with_params(path.to_str().ok_or_else(|| anyhow!("model path is not UTF-8"))?, params)
+                .with_context(|| format!("load {}", path.display()))?;
+        Ok(Self {
+            state: ctx.create_state()?,
+        })
+    }
+
+    /// Which language to tell Whisper it is hearing. It may only write in languages the user picked, so the
+    /// choice is the likeliest of those, not the likeliest overall.
+    ///
+    /// `whole` is for a complete recording, where English is never the answer if another language is on the
+    /// list: told "English", Whisper turns every sentence into English, while told the other language it
+    /// still writes English speech as English once it has some context. On a short live window that context
+    /// is missing and it translates instead, so there the likeliest language wins.
+    pub fn detect(&mut self, samples: &[f32], langs: &[&'static Language], whole: bool) -> &'static Language {
+        let others: Vec<&'static Language> = langs.iter().copied().filter(|l| l.code != "en").collect();
+        let langs = if whole && langs.len() > 1 && !others.is_empty() {
+            &others[..]
+        } else {
+            langs
+        };
+        if langs.len() < 2 {
+            return langs[0];
+        }
+        let probs = self
+            .state
+            .pcm_to_mel(&padded(samples), THREADS)
+            .and_then(|_| self.state.lang_detect(0, THREADS))
+            .map(|(_, p)| p)
+            .unwrap_or_default();
+        let p = |l: &Language| {
+            whisper_rs::get_lang_id(l.code)
+                .and_then(|i| probs.get(i as usize))
+                .copied()
+                .unwrap_or(0.0)
+        };
+        // first wins ties, so the main language is the fallback
+        langs
+            .iter()
+            .copied()
+            .rev()
+            .max_by(|a, b| p(a).total_cmp(&p(b)))
+            .unwrap_or(langs[0])
+    }
+
+    /// Transcribe 16 kHz mono audio. `prompt` is text Whisper treats as what was said just before.
+    /// `long` is for whole recordings: beam search, context carried from one 30 s window to the next, and
+    /// `progress` called with a percentage. Without it the call is tuned for speed on a short live window.
+    pub fn transcribe(
+        &mut self,
+        samples: &[f32],
+        lang: &Language,
+        prompt: &str,
+        long: bool,
+        progress: Option<Box<dyn FnMut(i32)>>,
+    ) -> Result<Vec<Segment>> {
+        let mut p = FullParams::new(if long {
+            SamplingStrategy::BeamSearch {
+                beam_size: 5,
+                patience: -1.0,
+            }
+        } else {
+            SamplingStrategy::Greedy { best_of: 1 }
+        });
+        p.set_n_threads(THREADS as i32);
+        p.set_language(Some(lang.code));
+        p.set_initial_prompt(prompt);
+        p.set_no_context(!long);
+        p.set_suppress_blank(true);
+        p.set_suppress_nst(true);
+        p.set_print_progress(false);
+        p.set_print_realtime(false);
+        p.set_print_special(false);
+        p.set_print_timestamps(false);
+        if let Some(f) = progress {
+            p.set_progress_callback_safe(f);
+        }
+        self.state.full(p, &padded(samples))?;
+        Ok((0..self.state.full_n_segments())
+            .filter_map(|i| self.state.get_segment(i))
+            .filter_map(|s| {
+                let text = s.to_str_lossy().ok()?.trim().to_string();
+                (!text.is_empty()).then(|| Segment {
+                    text,
+                    start: s.start_timestamp() as f32 / 100.0,
+                    end: s.end_timestamp() as f32 / 100.0,
+                })
+            })
+            .collect())
+    }
+}
+
+/// whisper.cpp rejects input shorter than about a second.
+fn padded(samples: &[f32]) -> std::borrow::Cow<'_, [f32]> {
+    const MIN: usize = 16000 * 11 / 10;
+    if samples.len() >= MIN {
+        samples.into()
+    } else {
+        let mut v = samples.to_vec();
+        v.resize(MIN, 0.0);
+        v.into()
+    }
 }

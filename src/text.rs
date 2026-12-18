@@ -1,23 +1,34 @@
-//! Final text step (OpenCC) and the two instant voice commands that bypass the LLM.
-use opencc_fmmseg::OpenCC;
-use std::sync::OnceLock;
+//! Small text fixes on Whisper's output, the two instant voice commands, and joining pieces of dictation.
 
-static OPENCC: OnceLock<OpenCC> = OnceLock::new();
-
-/// Convert to Traditional Chinese per the `opencc` setting ("s2twp", "s2hk", "off").
-pub fn finalize(text: &str, mode: &str) -> String {
-    // the X-ASR punct model emits "， " — drop the space after full-width punctuation
+/// Whisper often punctuates Chinese with half-width marks. Make a mark that follows a Chinese character
+/// full-width, and drop the space after full-width punctuation.
+pub fn tidy(text: &str) -> String {
+    let cjk = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c == ' ' && out.chars().last().is_some_and(|p| "，。？！：；、".contains(p)) {
+    let mut it = text.trim().chars().peekable();
+    while let Some(c) = it.next() {
+        let prev = out.chars().last();
+        if c == ' ' && prev.is_some_and(|p| "，。？！：；、".contains(p)) {
             continue;
         }
-        out.push(c);
+        let wide = match c {
+            ',' => '，',
+            '?' => '？',
+            '!' => '！',
+            ';' => '；',
+            ':' => '：',
+            // "3.5" and "v1.2" keep their dot
+            '.' if !it.peek().is_some_and(|n| n.is_ascii_alphanumeric()) => '。',
+            _ => c,
+        };
+        // next to a Chinese character on either side
+        out.push(if prev.is_some_and(cjk) || it.peek().copied().is_some_and(cjk) {
+            wide
+        } else {
+            c
+        });
     }
-    if mode == "off" || !out.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
-        return out;
-    }
-    OPENCC.get_or_init(OpenCC::new).convert(&out, mode, false)
+    out
 }
 
 #[derive(Debug, PartialEq)]

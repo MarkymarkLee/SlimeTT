@@ -59,11 +59,13 @@ pub fn models(url: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn cleanup(url: &str, model: &str, polish: bool, vocab: &str, raw: &str) -> Result<String> {
+/// `script` is `asr::script_rule`: which Chinese script to write, or "".
+pub fn cleanup(url: &str, model: &str, polish: bool, script: &str, vocab: &str, raw: &str) -> Result<String> {
+    let strict = STRICT_PROMPT.replace("{script}", script);
     let system = if polish {
-        format!("{STRICT_PROMPT}\n{POLISH_EXTRA}{vocab}")
+        format!("{strict}\n{POLISH_EXTRA}{vocab}")
     } else {
-        format!("{STRICT_PROMPT}{vocab}")
+        format!("{strict}{vocab}")
     };
     chat(url, model, &system, raw)
 }

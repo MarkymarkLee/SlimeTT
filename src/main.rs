@@ -2,14 +2,16 @@
 mod asr;
 mod audio;
 mod blob;
+mod cli;
 mod config;
 mod download;
 mod engine;
 mod llm;
 mod macos;
-mod sherpa_sys;
+mod stream;
 mod text;
 mod theme;
+mod ui;
 mod vocab;
 
 use config::Settings;
@@ -47,16 +49,23 @@ fn main() -> eframe::Result {
         }
         default_hook(info);
     }));
-    if std::env::args().nth(1).as_deref() == Some("--transcribe") {
-        return {
-            cli_transcribe(&std::env::args().nth(2).expect("wav path"));
-            Ok(())
-        };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(cmd @ ("transcribe" | "simulate" | "help" | "--help" | "-h")) = args.first().map(String::as_str) {
+        if let Err(e) = cli::run(cmd, &args[1..]) {
+            eprintln!("stt: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
     }
+    let size = match std::env::var("STT_SHOT_VIEW") {
+        Ok(v) if v.starts_with("setup") => ui::SETUP_SIZE,
+        Ok(_) => ui::SETTINGS_SIZE,
+        Err(_) => [640.0, 96.0],
+    };
     let opts = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([640.0, 96.0])
+            .with_inner_size(size)
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
@@ -68,7 +77,6 @@ fn main() -> eframe::Result {
     eframe::run_native("stt", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
-/// `stt --transcribe file.wav` — offline self-check of the ASR path without UI.
 /// If running from an .app bundle, start a fresh copy of it ~1 s after this process exits. False when not bundled (cargo run).
 fn relaunch_after_exit() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
@@ -84,20 +92,6 @@ fn relaunch_after_exit() -> bool {
         .arg(app)
         .spawn()
         .is_ok()
-}
-
-fn cli_transcribe(path: &str) {
-    let s = Settings::load();
-    let spec = asr::spec(&s.asr_model).expect("model key");
-    let dir = asr::ensure(spec, &|d, t| eprint!("\r{} / {} MB", d >> 20, t >> 20)).unwrap();
-    let rec = asr::Offline::load(spec, &dir, 8).unwrap();
-    let mut r = hound::WavReader::open(path).unwrap();
-    assert_eq!(r.spec().sample_rate, 16000, "need 16 kHz wav");
-    let samples: Vec<f32> = r.samples::<i16>().map(|x| x.unwrap() as f32 / 32768.0).collect();
-    let t = Instant::now();
-    let raw = rec.transcribe(&samples);
-    eprintln!("{} ms", t.elapsed().as_millis());
-    println!("{}", text::finalize(&raw, &s.opencc));
 }
 
 /// 24-bit BMP of an egui screenshot over the popup's dark panel colour (no image encoder in the dependency tree).
@@ -156,6 +150,8 @@ struct App {
     last_health: Instant,
     /// The engine has answered the Stop sent by `finish`: no more text is coming.
     asr_done: bool,
+    /// "undo" or "clear" was spoken in this recording, so the text no longer matches the audio.
+    commanded: bool,
     committing: Option<Instant>,
     /// On paste: the LLM rewriting the whole text, plus the raw text to paste if it fails.
     finalizing: Option<(String, Receiver<anyhow::Result<String>>)>,
@@ -163,6 +159,10 @@ struct App {
     error: String,
     show_settings: bool,
     show_onboarding: bool,
+    onboard_step: usize,
+    page: ui::Page,
+    /// `STT_SHOT_VIEW=<page name | setupN>`: with STT_SHOT, render that window's contents instead of the popup.
+    shot_view: Option<String>,
     /// Accessibility was granted when the hotkey monitors were installed (monitors set up before the grant never fire).
     ax_armed: bool,
     llm_models: Vec<String>,
@@ -194,7 +194,9 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         macos::hide_dock_icon();
         theme::apply(&cc.egui_ctx);
-        if let Ok(bytes) = std::fs::read(CJK_FONT) {
+        let cjk = std::fs::read(CJK_FONT).ok();
+        ui::install_fonts(&cc.egui_ctx, cjk.as_deref());
+        if let Some(bytes) = cjk {
             cc.egui_ctx.add_font(egui::epaint::text::FontInsert::new(
                 "cjk",
                 egui::FontData::from_owned(bytes),
@@ -253,6 +255,7 @@ impl App {
             health_rx: None,
             last_health: Instant::now() - Duration::from_secs(60),
             asr_done: true,
+            commanded: false,
             committing: None,
             finalizing: None,
             edit_base: String::new(),
@@ -265,6 +268,9 @@ impl App {
             error: String::new(),
             show_settings: false,
             show_onboarding: false,
+            onboard_step: 0,
+            page: ui::Page::General,
+            shot_view: std::env::var("STT_SHOT_VIEW").ok(),
             ax_armed: macos::accessibility_trusted(),
             llm_models: Vec::new(),
             models_rx: None,
@@ -279,6 +285,12 @@ impl App {
             last_voice: Instant::now() - Duration::from_secs(60),
         };
         app.install_hotkey(cc.egui_ctx.clone());
+        if let Some(v) = app.shot_view.clone() {
+            match v.strip_prefix("setup").map(|n| n.parse().unwrap_or(0)) {
+                Some(n) => (app.onboard_step, app.settings.onboarded) = (n, false),
+                None => app.page = ui::Page::named(&v).unwrap_or(ui::Page::General),
+            }
+        }
         if app.shot.is_some() {
             app.segments = vec![
                 "今天我們來測試一下 dictation 的排版，".into(),
@@ -392,6 +404,7 @@ impl App {
             self.open_popup();
         }
         self.recording = true;
+        self.commanded = false;
         self.engine.send(Cmd::Start).ok();
         if self.settings.sounds {
             macos::play_sound("Tink");
@@ -406,7 +419,11 @@ impl App {
         }
         self.recording = false;
         self.asr_done = false;
-        self.engine.send(Cmd::Stop).ok(); // also when not recording: its Stopped reply is what `poll` waits for
+        // also when not recording: its Stopped reply is what `poll` waits for. The engine's better second
+        // transcript replaces the text, so it is only wanted while the text is still exactly what was heard.
+        self.engine
+            .send(Cmd::Stop(self.edited.is_none() && !self.commanded))
+            .ok();
         if self.settings.sounds {
             macos::play_sound("Pop");
         }
@@ -416,7 +433,7 @@ impl App {
     fn cancel(&mut self) {
         if self.recording {
             self.recording = false;
-            self.engine.send(Cmd::Stop).ok();
+            self.engine.send(Cmd::Stop(false)).ok();
         }
         self.segments.clear();
         self.provisional.clear();
@@ -438,7 +455,7 @@ impl App {
     }
 
     fn push_final(&mut self, seg: String) {
-        let seg = self.vocab.apply(&text::finalize(&seg, &self.settings.opencc));
+        let seg = self.vocab.apply(&text::tidy(&seg));
         if let Some(buf) = &mut self.edited {
             match text::instant_command(&seg) {
                 Some(text::Instant::Undo) => {} // shortcut: no undo after manual edits, track inserts if wanted
@@ -467,8 +484,12 @@ impl App {
         match text::instant_command(&seg) {
             Some(text::Instant::Undo) => {
                 self.segments.pop();
+                self.commanded = true;
             }
-            Some(text::Instant::Clear) => self.segments.clear(),
+            Some(text::Instant::Clear) => {
+                self.segments.clear();
+                self.commanded = true;
+            }
             None => self.segments.push(seg),
         }
         self.caret = self.display_text().chars().count(); // cursor follows the text to its end
@@ -478,8 +499,7 @@ impl App {
     /// Count the typed word swaps between `shown` and `now`. A new swap is only applied to future dictation once
     /// the LLM judges it a real mishearing rather than a one-off edit (without an LLM: once seen three times).
     fn learn_fixes(&mut self, shown: &str, now: &str) {
-        let cc = &self.settings.opencc;
-        let (shown, now) = (text::finalize(shown, cc), text::finalize(now, cc));
+        let (shown, now) = (shown.to_string(), now.to_string());
         let before = self.vocab.clone();
         for e in self.vocab.learn(&shown, &now) {
             if self.settings.llm_enabled && self.llm_ok {
@@ -558,15 +578,19 @@ impl App {
                         self.last_voice = Instant::now();
                     }
                 }
-                Event::Provisional(t) => {
-                    self.provisional = self.vocab.apply(&text::finalize(&t, &self.settings.opencc))
-                }
+                Event::Provisional(t) => self.provisional = self.vocab.apply(&text::tidy(&t)),
                 Event::Final(t) => self.push_final(t),
                 Event::Status(s) => self.status = s,
                 Event::Error(e) => {
                     self.error = e;
                     self.recording = false;
                 }
+                Event::Whole(parts) if self.edited.is_none() => {
+                    self.segments = parts.iter().map(|p| self.vocab.apply(&text::tidy(p))).collect();
+                    self.caret = self.display_text().chars().count();
+                    self.caret_dirty = true;
+                }
+                Event::Whole(_) => {} // the user started typing meanwhile: their text stands
                 Event::Stopped => self.asr_done = true,
             }
         }
@@ -603,20 +627,21 @@ impl App {
                         self.commit(raw)
                     } // failed: paste raw
                 }
-            } else if self.asr_done || t.elapsed() > Duration::from_secs(3) {
-                // 3 s: engine busy loading a model, don't hang
+            } else if self.asr_done || t.elapsed() > Duration::from_secs(20) {
+                // 20 s: the engine is stuck (loading a model, say): don't hang forever
                 // regenerate the whole text in one LLM pass right before pasting
                 let raw = self.edited.clone().unwrap_or_else(|| text::join(&self.segments));
                 if self.settings.llm_enabled && self.llm_ok && !raw.trim().is_empty() {
                     let (tx, rx) = mpsc::channel();
-                    let ((url, model), polish, voc, r) = (
+                    let ((url, model), polish, script, voc, r) = (
                         self.llm_endpoint(),
                         self.settings.polish,
+                        asr::script_rule(&self.settings.languages),
                         self.vocab.prompt(),
                         raw.clone(),
                     );
                     std::thread::spawn(move || {
-                        tx.send(llm::cleanup(&url, &model, polish, &voc, &r)).ok();
+                        tx.send(llm::cleanup(&url, &model, polish, script, &voc, &r)).ok();
                     });
                     self.finalizing = Some((raw, rx));
                 } else {
@@ -637,7 +662,7 @@ impl App {
             let base = std::mem::take(&mut self.edit_base);
             self.learn_fixes(&base, &e);
         }
-        let out = text::finalize(&raw, &self.settings.opencc);
+        let out = raw;
         let target = self.target.take();
         if let Some(p) = &self.popup {
             p.hide(target.as_deref());
@@ -686,9 +711,9 @@ impl App {
                     |ui| {
                         ui.add_space((three_lines - slime) / 2.0); // centered on the text field
                         // hold briefly so the bubble doesn't flicker between words
-                        let mood = if self.finalizing.is_some() {
+                        let mood = if self.committing.is_some() || self.finalizing.is_some() {
                             blob::Mood::Writing
-                        } else if self.recording && self.last_voice.elapsed() < Duration::from_millis(600) {
+                        } else if self.recording && self.last_voice.elapsed() < Duration::from_millis(900) {
                             blob::Mood::Talking
                         } else {
                             blob::Mood::Idle
@@ -794,233 +819,6 @@ impl App {
             self.finish();
         }
     }
-
-    /// First-launch welcome + permissions (also shown at launch whenever a permission is missing).
-    fn onboarding_ui(&mut self, ctx: egui::Context) {
-        let ax = macos::accessibility_trusted();
-        let mic = macos::mic_status();
-        let (mut open, mut done) = (true, false);
-        let hotkeys = [&self.settings.hotkey, &self.settings.hotkey2]
-            .into_iter()
-            .filter(|h| !h.is_empty())
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" or ");
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("onboarding"),
-            egui::ViewportBuilder::default().with_title("Welcome to SlimeTT").with_inner_size([460.0, 400.0]).with_resizable(false), |root, _| {
-            egui::CentralPanel::default().show(root, |ui| {
-                ui.heading("Welcome to SlimeTT");
-                ui.label("Press your hotkey, talk, press it again — the text is pasted where your cursor was. Everything runs on this Mac.");
-                ui.add_space(14.0);
-                let step = |ui: &mut egui::Ui, title: &str, ok: bool, why: &str| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(if ok { "✓" } else { "○" }).size(18.0).color(if ok { theme::GREEN } else { theme::SUBTEXT }));
-                        ui.label(RichText::new(title).strong().size(15.0));
-                    });
-                    ui.label(RichText::new(why).color(theme::SUBTEXT));
-                };
-                step(ui, "1. Microphone", mic == macos::Mic::Granted, "So SlimeTT can hear you while you dictate.");
-                match mic {
-                    macos::Mic::NotAsked => if ui.button("Allow microphone").clicked() { macos::request_mic(); },
-                    macos::Mic::Denied => if ui.button("Open Microphone settings").clicked() { macos::open_microphone_settings(); },
-                    macos::Mic::Granted => {}
-                }
-                ui.add_space(12.0);
-                step(ui, "2. Accessibility", ax, "So the hotkey works in every app and the text can be pasted at your cursor.");
-                if !ax {
-                    if ui.button("Allow accessibility").clicked() { macos::prompt_accessibility(); }
-                    ui.label(RichText::new("Turn SlimeTT on in System Settings — it then restarts itself once so the hotkey works.").size(11.0).color(theme::SUBTEXT));
-                }
-                ui.add_space(12.0);
-                step(ui, "3. Your hotkey", true, &format!("Tap {hotkeys} to start, tap again to paste. Esc cancels. Change it in Settings (menu bar slime)."));
-                ui.add_space(16.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let ready = ax && mic == macos::Mic::Granted;
-                    if ui.add_enabled(ready, egui::Button::new(RichText::new("Start dictating").strong())).clicked() { done = true; }
-                    if !ready && ui.link("Skip for now").clicked() { done = true; }
-                });
-            });
-            if root.ctx().input(|i| i.viewport().close_requested()) { open = false; }
-        });
-        ctx.request_repaint_after(Duration::from_millis(500)); // pick up permission changes made in System Settings
-        if done || !open {
-            self.show_onboarding = false;
-            if !self.settings.onboarded {
-                self.settings.onboarded = true;
-                self.settings.save();
-            }
-        }
-    }
-
-    fn settings_ui(&mut self, ctx: egui::Context) {
-        // model list for the OpenAI-compatible endpoint: off the UI thread, once per url
-        if let Some(Ok((url, ids))) = self.models_rx.as_ref().map(|rx| rx.try_recv()) {
-            self.models_rx = None;
-            if url == self.settings.llm_url {
-                self.llm_models = ids;
-            }
-        }
-        if self.settings.llm_backend == "openai"
-            && self.llm_ok
-            && self.models_rx.is_none()
-            && self.models_url != self.settings.llm_url
-        {
-            let (tx, rx) = mpsc::channel();
-            let url = self.settings.llm_url.clone();
-            std::thread::spawn(move || {
-                let ids = llm::models(&url);
-                tx.send((url, ids)).ok();
-            });
-            self.models_rx = Some(rx);
-            self.models_url = self.settings.llm_url.clone();
-        }
-        if self.input_devices.is_empty() {
-            self.input_devices = audio::devices();
-        }
-        let before = self.settings.clone();
-        let mut open = true;
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("settings"),
-            egui::ViewportBuilder::default().with_title("SlimeTT Settings").with_inner_size([460.0, 560.0]), |root, _| {
-            egui::CentralPanel::default().show(root, |ui| { egui::ScrollArea::vertical().show(ui, |ui| {
-                egui::Grid::new("g").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                    for (slot, label) in [(0, "Hotkey"), (1, "Second hotkey")] {
-                        ui.label(label);
-                        ui.horizontal(|ui| {
-                            let cur = if slot == 0 { &mut self.settings.hotkey } else { &mut self.settings.hotkey2 };
-                            if self.capturing.as_ref().is_some_and(|c| c.0 == slot) {
-                                ui.label(RichText::new("Press a key or tap a modifier… (Esc cancels)").color(theme::BLUE));
-                            } else {
-                                ui.label(RichText::new(if cur.is_empty() { "none" } else { cur.as_str() }).monospace().strong());
-                                if self.capturing.is_none() && ui.button("Record").clicked() {
-                                    self._hotkey_handles.clear(); // so the tap being recorded doesn't start dictation
-                                    let (tx, rx) = mpsc::channel();
-                                    let ctx = ui.ctx().clone();
-                                    let handle = macos::capture_hotkey(move |r| { tx.send(r).ok(); ctx.request_repaint(); });
-                                    self.capturing = Some((slot, rx, handle));
-                                }
-                                if slot == 1 && !cur.is_empty() && ui.button("Clear").clicked() { cur.clear(); }
-                            }
-                        });
-                        ui.end_row();
-                    }
-                    let s = &mut self.settings;
-                    ui.label("ASR model");
-                    egui::ComboBox::from_id_salt("asr").selected_text(asr::spec(&s.asr_model).map(|m| m.label).unwrap_or("?")).show_ui(ui, |ui| {
-                        for m in asr::CATALOG.iter().filter(|m| m.kind != asr::Kind::OnlineTransducer) { ui.selectable_value(&mut s.asr_model, m.key.into(), m.label); }
-                    }); ui.end_row();
-                    ui.label("Streaming model");
-                    egui::ComboBox::from_id_salt("stream").selected_text(asr::spec(&s.asr_streaming_model).map(|m| m.label).unwrap_or("none (rolling re-transcription)")).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut s.asr_streaming_model, String::new(), "none (rolling re-transcription)");
-                        for m in asr::CATALOG.iter().filter(|m| m.kind == asr::Kind::OnlineTransducer) { ui.selectable_value(&mut s.asr_streaming_model, m.key.into(), m.label); }
-                    }); ui.end_row();
-                    ui.label("Microphone");
-                    egui::ComboBox::from_id_salt("mic").selected_text(if s.input_device.is_empty() { "System default" } else { &s.input_device }).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut s.input_device, String::new(), "System default").on_hover_text("Uses the built-in mic when the default is Bluetooth (AirPods), so your audio doesn't drop to call quality");
-                        for d in &self.input_devices { ui.selectable_value(&mut s.input_device, d.clone(), d); }
-                    }); ui.end_row();
-                    ui.label("Traditional Chinese");
-                    egui::ComboBox::from_id_salt("cc").selected_text(&s.opencc).show_ui(ui, |ui| {
-                        for (k, l) in [("s2twp", "s2twp (Taiwan words)"), ("s2tw", "s2tw (Taiwan chars)"), ("s2hk", "s2hk (Hong Kong)"), ("off", "off")] { ui.selectable_value(&mut s.opencc, k.into(), l); }
-                    }); ui.end_row();
-                    ui.label("Popup position");
-                    egui::ComboBox::from_id_salt("pos").selected_text(&s.popup_position).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut s.popup_position, "bottom".into(), "bottom"); ui.selectable_value(&mut s.popup_position, "top".into(), "top");
-                    }); ui.end_row();
-                    ui.label("Sound effects"); ui.checkbox(&mut s.sounds, ""); ui.end_row();
-                });
-                ui.separator();
-                ui.heading("LLM cleanup");
-                let down = if self.settings.llm_backend == "apple" { "Status: Apple Foundation Models unavailable (needs macOS 26+ with Apple Intelligence on) — dictation works, cleanup is skipped" }
-                           else { "Status: endpoint not reachable — dictation works, cleanup is skipped" };
-                ui.label(RichText::new(if self.llm_ok { "Status: connected" } else { down }).color(if self.llm_ok { theme::GREEN } else { theme::RED }));
-                let s = &mut self.settings;
-                egui::Grid::new("g2").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                    ui.label("Enabled"); ui.checkbox(&mut s.llm_enabled, ""); ui.end_row();
-                    ui.label("Provider");
-                    egui::ComboBox::from_id_salt("backend").selected_text(if s.llm_backend == "apple" { "Apple Foundation Models (on-device)" } else { "OpenAI-compatible endpoint" }).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut s.llm_backend, "apple".into(), "Apple Foundation Models (on-device)");
-                        ui.selectable_value(&mut s.llm_backend, "openai".into(), "OpenAI-compatible endpoint");
-                    }); ui.end_row();
-                    if s.llm_backend == "openai" {
-                        ui.label("URL"); ui.text_edit_singleline(&mut s.llm_url).on_hover_text("Base URL, e.g. http://127.0.0.1:11434 (oMLX, Ollama, LM Studio…)"); ui.end_row();
-                        ui.label("Model");
-                        egui::ComboBox::from_id_salt("llm").selected_text(&s.llm_model).show_ui(ui, |ui| {
-                            for m in &self.llm_models { ui.selectable_value(&mut s.llm_model, m.clone(), m); }
-                        }); ui.end_row();
-                    }
-                    ui.label("Polish wording"); ui.checkbox(&mut s.polish, "").on_hover_text("Also tighten rambling phrasing (may change wording)"); ui.end_row();
-                });
-                ui.separator();
-                ui.heading("Vocabulary");
-                ui.label(RichText::new("Fixes you type in the popup are counted here. Left: what it hears, right: what to write. A fix is only applied once it looks like a real mishearing (\"maybe\" rows are not applied yet — Keep to apply now). Leave left empty to just teach the LLM a name.").size(11.0).color(theme::SUBTEXT));
-                let before_vocab = self.vocab.clone();
-                egui::Grid::new("vocab").num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
-                    let mut remove = None;
-                    for (i, e) in self.vocab.entries.iter_mut().enumerate() {
-                        ui.add(egui::TextEdit::singleline(&mut e.heard).desired_width(150.0));
-                        ui.add(egui::TextEdit::singleline(&mut e.write).desired_width(150.0));
-                        if ui.button("✕").clicked() { remove = Some(i); }
-                        if e.pending {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("maybe ({}×)", e.seen)).size(11.0).color(theme::SUBTEXT));
-                                if ui.small_button("Keep").clicked() { e.pending = false; }
-                            });
-                        }
-                        ui.end_row();
-                    }
-                    if let Some(i) = remove { self.vocab.entries.remove(i); }
-                    let (h, w) = &mut self.vocab_new;
-                    ui.add(egui::TextEdit::singleline(h).hint_text("heard").desired_width(150.0));
-                    ui.add(egui::TextEdit::singleline(w).hint_text("write").desired_width(150.0));
-                    if ui.add_enabled(!w.trim().is_empty(), egui::Button::new("Add")).clicked() {
-                        let (h, w) = std::mem::take(&mut self.vocab_new);
-                        self.vocab.entries.push(vocab::Entry { heard: h.trim().into(), write: w.trim().into(), ..Default::default() });
-                    }
-                    ui.end_row();
-                });
-                if self.vocab != before_vocab { self.vocab.save(); }
-                ui.separator();
-                ui.heading("Permissions");
-                let ax = macos::accessibility_trusted();
-                ui.label(RichText::new(if ax { "Accessibility: granted" } else { "Accessibility: NOT granted — needed to paste into other apps and for the hotkey" }).color(if ax { theme::GREEN } else { theme::RED }));
-                if !ax && ui.button("Open Accessibility settings").clicked() { macos::open_accessibility_settings(); }
-                ui.label(RichText::new("Microphone access is requested the first time you record.").size(11.0).color(theme::SUBTEXT));
-                ui.separator();
-                ui.label(RichText::new(format!("Models: {}", config::models_dir().display())).size(11.0).color(theme::SUBTEXT));
-            }); });
-            if root.ctx().input(|i| i.viewport().close_requested()) { open = false; }
-        });
-        if let Some(r) = self.capturing.as_ref().and_then(|c| c.1.try_recv().ok()) {
-            let slot = self.capturing.take().unwrap().0;
-            if let Some(name) = r {
-                *(if slot == 0 {
-                    &mut self.settings.hotkey
-                } else {
-                    &mut self.settings.hotkey2
-                }) = name;
-            }
-            self.install_hotkey(ctx.clone()); // re-arm (also when cancelled)
-        }
-        if !open {
-            self.show_settings = false;
-            if self.capturing.take().is_some() {
-                self.install_hotkey(ctx.clone());
-            }
-        }
-        if self.settings != before {
-            self.settings.save();
-            self.engine.send(Cmd::Reload(Box::new(self.settings.clone()))).ok();
-            if (&self.settings.hotkey, &self.settings.hotkey2) != (&before.hotkey, &before.hotkey2) {
-                self.install_hotkey(ctx);
-            }
-            if (&self.settings.llm_url, &self.settings.llm_backend) != (&before.llm_url, &before.llm_backend) {
-                self.llm_models.clear();
-                self.models_url.clear();
-                self.llm_ok = false;
-                self.last_health = Instant::now() - Duration::from_secs(60);
-            }
-        }
-    }
 }
 
 impl Drop for App {
@@ -1058,12 +856,16 @@ impl eframe::App for App {
         });
     }
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        self.popup_ui(ui);
+        match self.shot_view.as_deref() {
+            Some(v) if v.starts_with("setup") => return self.setup_page(ui),
+            Some(_) => return self.settings_page(ui),
+            None => self.popup_ui(ui),
+        }
         if self.show_settings {
-            self.settings_ui(ui.ctx().clone());
+            self.settings_window(ui.ctx().clone());
         }
         if self.show_onboarding {
-            self.onboarding_ui(ui.ctx().clone());
+            self.setup_window(ui.ctx().clone());
         }
     }
 }

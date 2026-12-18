@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build target/release/SlimeTT.app: binary + sherpa-onnx dylibs in Contents/Frameworks + Info.plist.
+# Build target/release/SlimeTT.app: the binary (whisper.cpp is linked into it) + Info.plist.
 #   ./bundle.sh            build and sign the app
 #   ./bundle.sh --install  also quit the running copy, copy the app to /Applications and launch it
 set -e
@@ -8,9 +8,8 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --release
 APP=target/release/SlimeTT.app
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks"
+mkdir -p "$APP/Contents/MacOS"
 cp target/release/stt "$APP/Contents/MacOS/stt"
-cp vendor/sherpa-onnx/lib/libsherpa-onnx-c-api.dylib vendor/sherpa-onnx/lib/libonnxruntime.dylib "$APP/Contents/Frameworks/"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
