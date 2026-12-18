@@ -1,10 +1,5 @@
 //! Dictation engine thread: microphone audio -> Whisper -> provisional/final text events.
-use crate::{
-    asr, audio,
-    config::Settings,
-    stream::{self, Streamer},
-    vocab::Vocab,
-};
+use crate::{asr, audio, config::Settings, stream::Streamer, vocab::Vocab};
 use anyhow::Result;
 use std::{
     sync::mpsc::{self, Receiver, Sender},
@@ -13,8 +8,7 @@ use std::{
 
 pub enum Cmd {
     Start,
-    /// Stop recording. `true`: also transcribe the whole recording again in one piece (`Event::Whole`).
-    Stop(bool),
+    Stop,
     Reload(Box<Settings>),
     Quit,
 }
@@ -30,8 +24,6 @@ pub enum Event {
     /// Human-readable status (model loading, download progress) or "" when ready.
     Status(String),
     Error(String),
-    /// The complete recording transcribed again in one piece; replaces every `Final` of this recording.
-    Whole(Vec<String>),
     /// Reply to `Cmd::Stop`: every `Final` for the audio captured so far has been sent.
     Stopped,
 }
@@ -98,7 +90,6 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, events: Sender<Event>) {
     let (atx, arx) = mpsc::channel::<Vec<f32>>();
     let mut stream: Option<cpal::Stream> = None;
     let mut live = Streamer::default();
-    let mut recording: Vec<f32> = Vec::new(); // everything since Start, for the pass over the whole of it
     let mut langs = asr::chosen(&settings.languages);
     let mut words = String::new();
     let send = |u: crate::stream::Update| {
@@ -121,7 +112,6 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, events: Sender<Event>) {
             }
             Ok(Cmd::Start) => {
                 live = Streamer::default();
-                recording.clear();
                 words = terms();
                 while arx.try_recv().is_ok() {}
                 match audio::start(&settings.input_device, atx.clone()) {
@@ -133,21 +123,14 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, events: Sender<Event>) {
                     }
                 }
             }
-            Ok(Cmd::Stop(whole)) => {
+            Ok(Cmd::Stop) => {
                 if stream.take().is_some()
                     && let Some(w) = &mut whisper
                 {
                     while let Ok(chunk) = arx.try_recv() {
                         live.push(&chunk);
-                        recording.extend_from_slice(&chunk);
                     }
-                    match whole.then(|| stream::whole(w, &recording, &langs, &words)).flatten() {
-                        Some(text) => {
-                            events.send(Event::Provisional(String::new())).ok();
-                            events.send(Event::Whole(text)).ok();
-                        }
-                        None => send(live.pass(w, &langs, &words, true)),
-                    }
+                    send(live.pass(w, &langs, &words, true));
                     events.send(Event::Level(0.0)).ok();
                 }
                 events.send(Event::Stopped).ok();
@@ -162,7 +145,6 @@ fn run(mut settings: Settings, rx: Receiver<Cmd>, events: Sender<Event>) {
             let rms = (chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len().max(1) as f32).sqrt();
             events.send(Event::Level((rms * 6.0).min(1.0))).ok();
             live.push(&chunk);
-            recording.extend_from_slice(&chunk);
         }
         if live.due()
             && let Some(w) = &mut whisper

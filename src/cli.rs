@@ -13,8 +13,7 @@ const HELP: &str = "SlimeTT command line
           nohup stt transcribe meeting.m4a -o meeting.txt &
 
   stt simulate <recording>
-      Run a recording through live dictation, to check it without a microphone: prints the live preview
-      and the text that would be pasted.
+      Run a recording through live dictation, to check it without a microphone.
 
   Models: ";
 
@@ -62,11 +61,22 @@ pub fn run(cmd: &str, args: &[String]) -> Result<()> {
         // the same passes the app makes, one per 0.4 s of audio
         let (mut live, mut parts, mut slowest) = (Streamer::default(), Vec::new(), 0.0f32);
         let passes = samples.chunks(6400).len();
-        for chunk in samples.chunks(6400) {
+        for (i, chunk) in samples.chunks(6400).enumerate() {
             let t = Instant::now();
             live.push(chunk);
-            parts.extend(live.pass(&mut w, &langs, "", false).finals);
+            let u = live.pass(&mut w, &langs, "", false);
             slowest = slowest.max(t.elapsed().as_secs_f32());
+            if std::env::var_os("STT_TRACE").is_some() {
+                // what the popup would show after this pass: newly settled text, then the grey preview
+                let at = (i + 1) as f32 * 0.4;
+                eprintln!(
+                    "{at:5.1}s {:4.0}ms  + {:?}  ~ {}",
+                    t.elapsed().as_secs_f32() * 1e3,
+                    u.finals,
+                    u.provisional
+                );
+            }
+            parts.extend(u.finals);
         }
         let mean = started.elapsed().as_secs_f32() / passes as f32;
         eprintln!(
@@ -75,14 +85,11 @@ pub fn run(cmd: &str, args: &[String]) -> Result<()> {
             slowest * 1e3
         );
         parts.extend(live.pass(&mut w, &langs, "", true).finals);
-        let join = |parts: &[String]| text::join(&parts.iter().map(|p| text::tidy(p)).collect::<Vec<_>>());
-        // what the popup shows while you talk, then what is pasted when you stop
-        let fin = crate::stream::whole(&mut w, &samples, &langs, "")
-            .map_or("(too long: the live text is used)".into(), |p| join(&p));
-        format!("live:  {}\nfinal: {fin}", join(&parts))
+        let parts: Vec<String> = parts.iter().map(|p| text::tidy(p)).collect();
+        text::join(&parts)
     } else {
         // the language of the opening half minute decides for the whole recording
-        let lang = w.detect(&samples[..samples.len().min(16000 * 30)], &langs, true);
+        let lang = w.detect(&samples[..samples.len().min(16000 * 30)], &langs);
         let progress = move |p: i32| eprint!("\r{p:3}% of {:.0} min", secs / 60.0);
         let segs = w.transcribe(&samples, lang, lang.hint, true, Some(Box::new(progress)))?;
         segs.iter()

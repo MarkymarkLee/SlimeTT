@@ -133,9 +133,6 @@ struct App {
     /// Settings "Record" in progress: which slot (0/1), result channel, the capture monitor (dropped when done).
     esc_rx: Receiver<()>,
     _esc_monitor: Option<Monitor>,
-    /// Child `fm serve` while the Apple backend is selected.
-    fm: Option<std::process::Child>,
-    fm_tried: Instant,
     capturing: Option<(usize, Receiver<Option<String>>, Option<Monitor>)>,
     _tray: Option<tray_icon::TrayIcon>,
     open_settings: Arc<AtomicBool>,
@@ -146,12 +143,10 @@ struct App {
     provisional: String,
     llm_ok: bool,
     /// In-flight health check: (endpoint url it checked, result).
-    health_rx: Option<Receiver<(String, bool)>>,
+    health_rx: Option<Receiver<(llm::Endpoint, bool)>>,
     last_health: Instant,
     /// The engine has answered the Stop sent by `finish`: no more text is coming.
     asr_done: bool,
-    /// "undo" or "clear" was spoken in this recording, so the text no longer matches the audio.
-    commanded: bool,
     committing: Option<Instant>,
     /// On paste: the LLM rewriting the whole text, plus the raw text to paste if it fails.
     finalizing: Option<(String, Receiver<anyhow::Result<String>>)>,
@@ -239,8 +234,6 @@ impl App {
             hotkey_rx,
             hotkey_tx,
             _hotkey_handles: Vec::new(),
-            fm: None,
-            fm_tried: Instant::now() - Duration::from_secs(60),
             capturing: None,
             esc_rx,
             _esc_monitor: esc_monitor,
@@ -255,7 +248,6 @@ impl App {
             health_rx: None,
             last_health: Instant::now() - Duration::from_secs(60),
             asr_done: true,
-            commanded: false,
             committing: None,
             finalizing: None,
             edit_base: String::new(),
@@ -375,13 +367,8 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// (url, model) of the selected LLM backend.
-    fn llm_endpoint(&self) -> (String, String) {
-        if self.settings.llm_backend == "apple" {
-            (llm::FM_URL.into(), llm::FM_MODEL.into())
-        } else {
-            (self.settings.llm_url.clone(), self.settings.llm_model.clone())
-        }
+    fn llm_endpoint(&self) -> llm::Endpoint {
+        llm::endpoint(&self.settings)
     }
 
     fn open_popup(&mut self) {
@@ -403,8 +390,13 @@ impl App {
         if !self.popup.as_ref().is_some_and(|p| p.visible()) {
             self.open_popup();
         }
+        if !self.settings.onboarded {
+            // dictating with setup still open: load the model chosen so far rather than record into nothing
+            self.settings.onboarded = true;
+            self.settings.save();
+            self.engine.send(Cmd::Reload(Box::new(self.settings.clone()))).ok();
+        }
         self.recording = true;
-        self.commanded = false;
         self.engine.send(Cmd::Start).ok();
         if self.settings.sounds {
             macos::play_sound("Tink");
@@ -419,11 +411,7 @@ impl App {
         }
         self.recording = false;
         self.asr_done = false;
-        // also when not recording: its Stopped reply is what `poll` waits for. The engine's better second
-        // transcript replaces the text, so it is only wanted while the text is still exactly what was heard.
-        self.engine
-            .send(Cmd::Stop(self.edited.is_none() && !self.commanded))
-            .ok();
+        self.engine.send(Cmd::Stop).ok(); // also when not recording: its Stopped reply is what `poll` waits for
         if self.settings.sounds {
             macos::play_sound("Pop");
         }
@@ -433,7 +421,7 @@ impl App {
     fn cancel(&mut self) {
         if self.recording {
             self.recording = false;
-            self.engine.send(Cmd::Stop(false)).ok();
+            self.engine.send(Cmd::Stop).ok();
         }
         self.segments.clear();
         self.provisional.clear();
@@ -484,12 +472,8 @@ impl App {
         match text::instant_command(&seg) {
             Some(text::Instant::Undo) => {
                 self.segments.pop();
-                self.commanded = true;
             }
-            Some(text::Instant::Clear) => {
-                self.segments.clear();
-                self.commanded = true;
-            }
+            Some(text::Instant::Clear) => self.segments.clear(),
             None => self.segments.push(seg),
         }
         self.caret = self.display_text().chars().count(); // cursor follows the text to its end
@@ -503,17 +487,14 @@ impl App {
         let before = self.vocab.clone();
         for e in self.vocab.learn(&shown, &now) {
             if self.settings.llm_enabled && self.llm_ok {
-                let ((url, model), tx, (s, n)) =
-                    (self.llm_endpoint(), self.vocab_tx.clone(), (shown.clone(), now.clone()));
-                std::thread::spawn(
-                    move || match llm::keep_fix(&url, &model, &e.heard, &e.write, e.seen, &s, &n) {
-                        Ok(keep) => {
-                            log::info!("vocab: {:?} -> {:?} seen {}: keep={keep}", e.heard, e.write, e.seen);
-                            tx.send((e.heard, e.write, keep)).ok();
-                        }
-                        Err(err) => log::warn!("vocab llm: {err:#}"),
-                    },
-                );
+                let (ep, tx, (s, n)) = (self.llm_endpoint(), self.vocab_tx.clone(), (shown.clone(), now.clone()));
+                std::thread::spawn(move || match llm::keep_fix(&ep, &e.heard, &e.write, e.seen, &s, &n) {
+                    Ok(keep) => {
+                        log::info!("vocab: {:?} -> {:?} seen {}: keep={keep}", e.heard, e.write, e.seen);
+                        tx.send((e.heard, e.write, keep)).ok();
+                    }
+                    Err(err) => log::warn!("vocab llm: {err:#}"),
+                });
             } else if e.seen >= 3 {
                 self.vocab.confirm(&e.heard, &e.write);
             }
@@ -552,24 +533,6 @@ impl App {
         if self.open_settings.swap(false, Ordering::Relaxed) {
             self.open_settings_window(ctx);
         }
-        // keep `fm serve` running exactly while the Apple backend is selected
-        let want_fm = self.settings.llm_enabled && self.settings.llm_backend == "apple";
-        // (rate-limited and only while unreachable: a leftover server holding the port makes a new one exit at once)
-        if want_fm
-            && !self.llm_ok
-            && self.fm_tried.elapsed() > Duration::from_secs(10)
-            && self
-                .fm
-                .as_mut()
-                .is_none_or(|c| c.try_wait().map_or(true, |s| s.is_some()))
-        {
-            self.fm = llm::spawn_fm();
-            self.fm_tried = Instant::now();
-            self.last_health = Instant::now() - Duration::from_secs(9); // re-check in ~1 s, once it has started
-        } else if !want_fm && let Some(mut c) = self.fm.take() {
-            c.kill().ok();
-            c.wait().ok();
-        }
         while let Ok(ev) = self.events.try_recv() {
             match ev {
                 Event::Level(l) => {
@@ -585,20 +548,14 @@ impl App {
                     self.error = e;
                     self.recording = false;
                 }
-                Event::Whole(parts) if self.edited.is_none() => {
-                    self.segments = parts.iter().map(|p| self.vocab.apply(&text::tidy(p))).collect();
-                    self.caret = self.display_text().chars().count();
-                    self.caret_dirty = true;
-                }
-                Event::Whole(_) => {} // the user started typing meanwhile: their text stands
                 Event::Stopped => self.asr_done = true,
             }
         }
         // LLM health, every 10 s, off-thread
-        if let Some(Ok((url, ok))) = self.health_rx.as_ref().map(|rx| rx.try_recv()) {
+        if let Some(Ok((ep, ok))) = self.health_rx.as_ref().map(|rx| rx.try_recv()) {
             self.health_rx = None;
             // a result for an endpoint that's no longer selected (switched/edited meanwhile) is stale: re-check now
-            if url == self.llm_endpoint().0 {
+            if ep == self.llm_endpoint() {
                 self.llm_ok = ok;
             } else {
                 self.last_health = Instant::now() - Duration::from_secs(60);
@@ -606,10 +563,10 @@ impl App {
         }
         if self.health_rx.is_none() && self.last_health.elapsed() > Duration::from_secs(10) {
             let (tx, rx) = mpsc::channel();
-            let url = self.llm_endpoint().0;
+            let ep = self.llm_endpoint();
             std::thread::spawn(move || {
-                let ok = llm::healthy(&url);
-                tx.send((url, ok)).ok();
+                let ok = llm::healthy(&ep);
+                tx.send((ep, ok)).ok();
             });
             self.health_rx = Some(rx);
             self.last_health = Instant::now();
@@ -633,7 +590,7 @@ impl App {
                 let raw = self.edited.clone().unwrap_or_else(|| text::join(&self.segments));
                 if self.settings.llm_enabled && self.llm_ok && !raw.trim().is_empty() {
                     let (tx, rx) = mpsc::channel();
-                    let ((url, model), polish, script, voc, r) = (
+                    let (ep, polish, script, voc, r) = (
                         self.llm_endpoint(),
                         self.settings.polish,
                         asr::script_rule(&self.settings.languages),
@@ -641,7 +598,7 @@ impl App {
                         raw.clone(),
                     );
                     std::thread::spawn(move || {
-                        tx.send(llm::cleanup(&url, &model, polish, script, &voc, &r)).ok();
+                        tx.send(llm::cleanup(&ep, polish, script, &voc, &r)).ok();
                     });
                     self.finalizing = Some((raw, rx));
                 } else {
@@ -817,14 +774,6 @@ impl App {
             }
         } else if enter {
             self.finish();
-        }
-    }
-}
-
-impl Drop for App {
-    fn drop(&mut self) {
-        if let Some(mut c) = self.fm.take() {
-            c.kill().ok();
         }
     }
 }

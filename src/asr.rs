@@ -157,20 +157,9 @@ impl Whisper {
         })
     }
 
-    /// Which language to tell Whisper it is hearing. It may only write in languages the user picked, so the
-    /// choice is the likeliest of those, not the likeliest overall.
-    ///
-    /// `whole` is for a complete recording, where English is never the answer if another language is on the
-    /// list: told "English", Whisper turns every sentence into English, while told the other language it
-    /// still writes English speech as English once it has some context. On a short live window that context
-    /// is missing and it translates instead, so there the likeliest language wins.
-    pub fn detect(&mut self, samples: &[f32], langs: &[&'static Language], whole: bool) -> &'static Language {
-        let others: Vec<&'static Language> = langs.iter().copied().filter(|l| l.code != "en").collect();
-        let langs = if whole && langs.len() > 1 && !others.is_empty() {
-            &others[..]
-        } else {
-            langs
-        };
+    /// Which of `langs` is being spoken. Whisper may only write in languages the user picked, so the choice is
+    /// the likeliest of those, not the likeliest overall.
+    pub fn detect(&mut self, samples: &[f32], langs: &[&'static Language]) -> &'static Language {
         if langs.len() < 2 {
             return langs[0];
         }
@@ -227,19 +216,49 @@ impl Whisper {
         if let Some(f) = progress {
             p.set_progress_callback_safe(f);
         }
+        if !long {
+            // one segment per word, each with its own time: Whisper's own segments are usually the whole
+            // window in one piece, which leaves nowhere to split a finished sentence off
+            p.set_token_timestamps(true);
+            p.set_split_on_word(true);
+            p.set_max_len(1);
+        }
         self.state.full(p, &padded(samples))?;
-        Ok((0..self.state.full_n_segments())
+        let segs = (0..self.state.full_n_segments())
             .filter_map(|i| self.state.get_segment(i))
             .filter_map(|s| {
-                let text = s.to_str_lossy().ok()?.trim().to_string();
-                (!text.is_empty()).then(|| Segment {
-                    text,
+                Some(Segment {
+                    text: s.to_str_lossy().ok()?.to_string(),
                     start: s.start_timestamp() as f32 / 100.0,
                     end: s.end_timestamp() as f32 / 100.0,
                 })
-            })
-            .collect())
+            });
+        let mut out = if long { segs.collect() } else { sentences(segs) };
+        out.iter_mut().for_each(|s| s.text = s.text.trim().to_string());
+        out.retain(|s| !s.text.is_empty());
+        Ok(out)
     }
+}
+
+/// Words joined into sentences: a new one starts after a word that ends in sentence punctuation.
+pub fn sentences(words: impl Iterator<Item = Segment>) -> Vec<Segment> {
+    let mut out: Vec<Segment> = Vec::new();
+    let mut open = false;
+    for w in words {
+        match out.last_mut() {
+            Some(s) if open => {
+                s.text.push_str(&w.text);
+                s.end = w.end;
+            }
+            _ => out.push(Segment {
+                text: w.text.clone(),
+                ..w
+            }),
+        }
+        let done = w.text.trim_end().ends_with(['.', '?', '!', '。', '？', '！']);
+        open = !done || out.last().is_some_and(|s| s.text.trim().is_empty());
+    }
+    out
 }
 
 /// whisper.cpp rejects input shorter than about a second.

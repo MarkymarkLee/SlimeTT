@@ -55,7 +55,6 @@ echo "built $APP"
 
 # quit the running copy, install, launch (permission grants survive: same signing identity)
 pkill -x stt || true
-pkill -f 'fm serve --host 127.0.0.1 --port 11976' || true  # the app's Apple FM server (SIGTERM skips the app's cleanup)
 rm -rf /Applications/SlimeTT.app
 cp -R "$APP" /Applications/
 open /Applications/SlimeTT.app

@@ -171,7 +171,7 @@ fn sep(ui: &mut egui::Ui) {
 /// The row's height is fixed from the text before anything is placed, so the centring can't drift.
 fn row(ui: &mut egui::Ui, title: &str, desc: &str, right: impl FnOnce(&mut egui::Ui)) {
     let w = ui.available_width();
-    let wrap = w * 0.58;
+    let wrap = w * 0.5; // the widest controls take 240pt of the other half
     let head = ui.painter().layout(title.into(), fm(14.0), theme::TEXT, wrap);
     let note = (!desc.is_empty()).then(|| ui.painter().layout(desc.into(), f(12.5), theme::SUBTEXT, wrap));
     let text_h = head.size().y + note.as_ref().map_or(0.0, |g| g.size().y + 3.0);
@@ -360,8 +360,12 @@ impl App {
             },
         );
         ctx.request_repaint_after(Duration::from_millis(100)); // permission changes made in System Settings, the slime
-        if !open {
+        if !self.show_onboarding || !open {
+            // however setup ends (finished, or the window closed half way), it counts as done: the engine
+            // only loads a speech model after that, and without one dictation silently hears nothing
             self.show_onboarding = false;
+            self.onboard_step = 0;
+            self.settings.onboarded = true;
         }
         self.apply_settings(&before, ctx);
     }
@@ -376,7 +380,7 @@ impl App {
         if (&self.settings.hotkey, &self.settings.hotkey2) != (&before.hotkey, &before.hotkey2) {
             self.install_hotkey(ctx);
         }
-        if (&self.settings.llm_url, &self.settings.llm_backend) != (&before.llm_url, &before.llm_backend) {
+        if llm::endpoint(&self.settings) != llm::endpoint(before) {
             self.llm_models.clear();
             self.models_url.clear();
             self.llm_ok = false;
@@ -432,7 +436,7 @@ impl App {
                 self.llm_models = ids;
             }
         }
-        if self.settings.llm_backend == "openai"
+        if self.settings.llm_backend == "custom"
             && self.llm_ok
             && self.models_rx.is_none()
             && self.models_url != self.settings.llm_url
@@ -713,6 +717,8 @@ impl App {
 
     fn page_cleanup(&mut self, ui: &mut egui::Ui) {
         let (ok, s) = (self.llm_ok, &mut self.settings);
+        let provider = llm::provider(&s.llm_backend);
+        let hosted = !provider.url.is_empty();
         card(ui, |ui| {
             let what = "Fixes punctuation, applies spoken corrections like “eight, no wait, nine”, and writes numbers as digits.";
             row(ui, "Clean up after dictation", what, |ui| {
@@ -720,16 +726,14 @@ impl App {
             });
             if s.llm_enabled {
                 sep(ui);
-                let why = match (ok, s.llm_backend.as_str()) {
+                let why = match (ok, hosted) {
                     (true, _) => "",
-                    (false, "apple") => {
-                        "Needs macOS 26 with Apple Intelligence turned on. Until then your words are pasted as spoken."
-                    }
+                    (false, true) => "Add your API key below. Until then your words are pasted as spoken.",
                     _ => "The server isn't answering. Until it does, your words are pasted as spoken.",
                 };
                 row(ui, "Status", why, |ui| {
                     if ok {
-                        state(ui, "Connected", theme::GREEN);
+                        state(ui, if hosted { "Ready" } else { "Connected" }, theme::GREEN);
                     } else {
                         state(ui, "Not available", theme::RED);
                     }
@@ -743,22 +747,52 @@ impl App {
         card(ui, |ui| {
             row(
                 ui,
-                "Runs on",
-                "Apple's model is built into macOS. Or use any OpenAI-compatible server.",
+                "Provider",
+                "A server on your own machine, or a hosted service with your API key.",
                 |ui| {
-                    segmented(
-                        ui,
-                        &mut s.llm_backend,
-                        &[("apple", "Apple, on-device"), ("openai", "Your own server")],
-                    );
+                    egui::ComboBox::from_id_salt("provider")
+                        .width(240.0)
+                        .selected_text(provider.label)
+                        .show_ui(ui, |ui| {
+                            for p in llm::PROVIDERS {
+                                if ui.selectable_label(s.llm_backend == p.key, p.label).clicked()
+                                    && s.llm_backend != p.key
+                                {
+                                    s.llm_backend = p.key.into();
+                                    (s.llm_key, s.llm_hosted_model) = Default::default(); // they belong to the old provider
+                                }
+                            }
+                        });
                 },
             );
-            if s.llm_backend == "openai" {
+            sep(ui);
+            if hosted {
+                row(
+                    ui,
+                    "API key",
+                    "From your account with the provider. Kept in SlimeTT's settings file on this Mac.",
+                    |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut s.llm_key)
+                                .password(true)
+                                .hint_text("Paste your key")
+                                .desired_width(240.0),
+                        );
+                    },
+                );
                 sep(ui);
+                row(ui, "Model", "Leave empty for a small, fast one.", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut s.llm_hosted_model)
+                            .hint_text(provider.model)
+                            .desired_width(240.0),
+                    );
+                });
+            } else {
                 row(
                     ui,
                     "Server address",
-                    "For example oMLX, Ollama or LM Studio on this Mac.",
+                    "Any OpenAI-compatible server: Ollama, oMLX, LM Studio…",
                     |ui| {
                         ui.add(egui::TextEdit::singleline(&mut s.llm_url).desired_width(240.0));
                     },
@@ -785,6 +819,13 @@ impl App {
                 },
             );
         });
+        if hosted {
+            ui.add_space(10.0);
+            ui.label(sub(format!(
+                "With {0}, the text you dictate is sent to {0} to be cleaned up. Your voice never leaves this Mac.",
+                provider.label
+            )));
+        }
     }
 
     fn page_vocabulary(&mut self, ui: &mut egui::Ui) {

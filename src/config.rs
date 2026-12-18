@@ -13,8 +13,13 @@ pub struct Settings {
     /// Keys into asr::LANGUAGES, the main language first. Whisper only writes in these.
     pub languages: Vec<String>,
     pub llm_enabled: bool,
-    /// "apple" = on-device Apple Foundation Models (the app runs `fm serve`); "openai" = any OpenAI-compatible endpoint at llm_url/llm_model.
+    /// Key into llm::PROVIDERS: "custom" (the server at llm_url/llm_model) or a hosted provider.
     pub llm_backend: String,
+    /// API key for a hosted provider.
+    // shortcut: kept in settings.toml (readable only by the user), move to the Keychain if that isn't enough
+    pub llm_key: String,
+    /// Model for a hosted provider; "" = that provider's default.
+    pub llm_hosted_model: String,
     pub llm_url: String,
     pub llm_model: String,
     pub polish: bool,
@@ -34,8 +39,10 @@ impl Default for Settings {
             hotkey2: String::new(),
             asr_model: crate::asr::DEFAULT_MODEL.into(),
             languages: vec!["en".into()],
-            llm_enabled: true,
-            llm_backend: "apple".into(),
+            llm_enabled: false, // nothing to clean up with until a server or a key is set
+            llm_backend: "custom".into(),
+            llm_key: String::new(),
+            llm_hosted_model: String::new(),
             llm_url: "http://127.0.0.1:11434".into(),
             llm_model: "Qwen3.6-35B-A3B-MLX-4bit".into(),
             polish: false,
@@ -70,12 +77,20 @@ impl Settings {
                     s.asr_model = crate::asr::DEFAULT_MODEL.into();
                     s.onboarded = false;
                 }
+                // "openai" used to mean any OpenAI-compatible server, and Apple's on-device model is gone
+                if matches!(s.llm_backend.as_str(), "openai" | "apple") {
+                    s.llm_backend = "custom".into();
+                }
                 s
             })
             .unwrap_or_default()
     }
     pub fn save(&self) {
-        if let Err(e) = std::fs::write(app_dir().join("settings.toml"), toml::to_string_pretty(self).unwrap()) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = app_dir().join("settings.toml");
+        let done = std::fs::write(&path, toml::to_string_pretty(self).unwrap())
+            .and_then(|_| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))); // it can hold an API key
+        if let Err(e) = done {
             log::error!("save settings: {e}");
         }
     }
